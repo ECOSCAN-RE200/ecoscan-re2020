@@ -46,7 +46,6 @@ function getFirestoreServer() {
   const adminApp = getFirebaseAdmin();
   if (!adminApp) return null;
   
-  // Detect custom databaseId from config or environment variable
   let databaseId: string | undefined = undefined;
   try {
     const firebaseConfigPath = path.join(process.cwd(), 'firebase-applet-config.json');
@@ -58,7 +57,6 @@ function getFirestoreServer() {
     console.warn('[EcoScan Firebase Admin] Could not read databaseId from config file:', e);
   }
 
-  // Support environment variable override if set in Render
   if (process.env.VITE_FIREBASE_DATABASE_ID) {
     databaseId = process.env.VITE_FIREBASE_DATABASE_ID;
   }
@@ -91,8 +89,6 @@ function getStripeInstance(): Stripe | null {
 async function startServer() {
   const app = express();
   
-  // On Render or other standard cloud providers, we must listen to their custom port. 
-  // Otherwise, inside Google AI Studio, we must strictly bind to port 3000 as mandated by the sandbox reverse proxy.
   let PORT = 3000;
   if (process.env.RENDER === 'true' && process.env.PORT) {
     PORT = parseInt(process.env.PORT, 10);
@@ -100,8 +96,6 @@ async function startServer() {
     PORT = parseInt(process.env.PORT, 10);
   }
 
-  // Stripe webhook route needs raw body for key verification
-  // We place it BEFORE express.json() so the payload stream doesn't get consumed
   app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async (req: any, res: any) => {
     const stripe = getStripeInstance();
     const signature = req.headers['stripe-signature'];
@@ -143,7 +137,6 @@ async function startServer() {
 
             if (planType === 'single-report') {
               if (projectId) {
-                // Read & append unlocked report inside dynamic transactions
                 await dbServer.runTransaction(async (transaction) => {
                   const userDoc = await transaction.get(userRef);
                   const currentUnlocks = userDoc.exists ? (userDoc.data()?.unlockedReports || []) : [];
@@ -158,7 +151,7 @@ async function startServer() {
               } else {
                 console.warn('[Stripe Webhook] Received single-report buy but projectId metadata is empty');
               }
-            } else if (planType === 'pro' || planType === 'enterprise') {
+            } else if (planType === 'pro' || planType === 'enterprise' || planType === 'bureau-acv') {
               await userRef.set({
                 tier: planType,
                 updatedAt: admin.firestore.FieldValue.serverTimestamp()
@@ -179,10 +172,8 @@ async function startServer() {
     res.json({ received: true });
   });
 
-  // Middleware for parsing JSON (Applied to all other routes)
   app.use(express.json());
 
-  // API router
   app.post('/api/gemini/analyze', async (req, res) => {
     try {
       const apiKey = process.env.GEMINI_API_KEY;
@@ -197,7 +188,6 @@ async function startServer() {
         return res.status(400).json({ error: 'Données du projet manquantes.' });
       }
 
-      // Lazy-initialization of GoogleGenAI
       const ai = new GoogleGenAI({
         apiKey: apiKey,
         httpOptions: {
@@ -223,6 +213,36 @@ ${project.materials.length === 0 ? "Aucun matériau saisi." : project.materials.
 
 Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs RE2020 comme le carbone des matériaux Ic_construction ou l'énergie Ic_énergie). Propose des scores sur 100, une évaluation de conformité, liste des points forts, et suggère pour chaque matériau à fort potentiel carbone des alternatives spécifiques concrètes (par ex: bois de structure ou d'ossature, béton bas ou très bas carbone pour les fondations/dalles, ouate de cellulose ou fibre de bois pour l'isolation, fenêtres bois, etc.). Réponds en français de manière hyper-professionnelle et constructive.`;
 
+      const responseSchema = {
+        type: Type.OBJECT,
+        properties: {
+          globalScore: { type: Type.INTEGER, description: "Note globale d'éco-conception de 0 à 100" },
+          carbonEmbodiesScore: { type: Type.INTEGER, description: "Note d'empreinte carbone des matériaux de 0 à 100" },
+          carbonOperationalScore: { type: Type.INTEGER, description: "Note d'énergie opérationnelle de 0 à 100" },
+          thermalPerformanceScore: { type: Type.INTEGER, description: "Note de performance thermique globale de 0 à 100" },
+          analysisSummary: { type: Type.STRING, description: "Synthèse textuelle du projet et de sa qualité environnementale" },
+          pointsForts: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Liste des points forts écologiques majeurs du projet" },
+          pistesAmelioration: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Liste de pistes concrètes d'amélioration d'éco-conception" },
+          re2020Status: { type: Type.STRING, description: 'Estimation de conformité RE2020 : "conforme", "limite", "non_conforme"' },
+          re2020Explanation: { type: Type.STRING, description: "Justification du statut réglementaire estimé" },
+          alternatives: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                originalMaterialId: { type: Type.STRING },
+                originalMaterialName: { type: Type.STRING },
+                suggestedMaterial: { type: Type.STRING, description: "Matériau alternatif éco-conçu recommandé" },
+                carbonSaving: { type: Type.NUMBER, description: "Pourcentage d'économie de gaz à effet de serre (0-100)" },
+                reason: { type: Type.STRING, description: "Bénéfice technique et environnemental" }
+              },
+              required: ["originalMaterialId", "originalMaterialName", "suggestedMaterial", "carbonSaving", "reason"]
+            }
+          }
+        },
+        required: ["globalScore", "carbonEmbodiesScore", "carbonOperationalScore", "thermalPerformanceScore", "analysisSummary", "pointsForts", "pistesAmelioration", "re2020Status", "re2020Explanation", "alternatives"]
+      };
+
       let response;
       let primaryModel = 'gemini-3.5-flash';
       let fallbackModel = 'gemini-flash-latest';
@@ -231,123 +251,14 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
         response = await ai.models.generateContent({
           model: primaryModel,
           contents: clientPrompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                globalScore: { type: Type.INTEGER, description: "Note globale d'éco-conception de 0 à 100" },
-                carbonEmbodiesScore: { type: Type.INTEGER, description: "Note d'empreinte carbone des matériaux de 0 à 100" },
-                carbonOperationalScore: { type: Type.INTEGER, description: "Note d'énergie opérationnelle de 0 à 100" },
-                thermalPerformanceScore: { type: Type.INTEGER, description: "Note de performance thermique globale de 0 à 100" },
-                analysisSummary: { type: Type.STRING, description: "Synthèse textuelle du projet et de sa qualité environnementale" },
-                pointsForts: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: "Liste des points forts écologiques majeurs du projet"
-                },
-                pistesAmelioration: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: "Liste de pistes concrètes d'amélioration d'éco-conception"
-                },
-                re2020Status: {
-                  type: Type.STRING,
-                  description: 'Estimation de conformité RE2020 : "conforme", "limite", "non_conforme"'
-                },
-                re2020Explanation: { type: Type.STRING, description: "Justification du statut réglementaire estimé" },
-                alternatives: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      originalMaterialId: { type: Type.STRING },
-                      originalMaterialName: { type: Type.STRING },
-                      suggestedMaterial: { type: Type.STRING, description: "Matériau alternatif éco-conçu recommandé" },
-                      carbonSaving: { type: Type.NUMBER, description: "Pourcentage d'économie de gaz à effet de serre (0-100)" },
-                      reason: { type: Type.STRING, description: "Bénéfice technique et environnemental" }
-                    },
-                    required: ["originalMaterialId", "originalMaterialName", "suggestedMaterial", "carbonSaving", "reason"]
-                  }
-                }
-              },
-              required: [
-                "globalScore",
-                "carbonEmbodiesScore",
-                "carbonOperationalScore",
-                "thermalPerformanceScore",
-                "analysisSummary",
-                "pointsForts",
-                "pistesAmelioration",
-                "re2020Status",
-                "re2020Explanation",
-                "alternatives"
-              ]
-            }
-          }
+          config: { responseMimeType: 'application/json', responseSchema }
         });
       } catch (primaryModelError: any) {
-        console.warn(`Primary model (${primaryModel}) failed or is not available. Falling back to ${fallbackModel}. Error:`, primaryModelError.message || primaryModelError);
-        
-        // Attempt fallback model
+        console.warn(`Primary model (${primaryModel}) failed. Falling back to ${fallbackModel}.`);
         response = await ai.models.generateContent({
           model: fallbackModel,
           contents: clientPrompt,
-          config: {
-            responseMimeType: 'application/json',
-            // Keep same schema config for the fallback
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                globalScore: { type: Type.INTEGER, description: "Note globale d'éco-conception de 0 à 100" },
-                carbonEmbodiesScore: { type: Type.INTEGER, description: "Note d'empreinte carbone des matériaux de 0 à 100" },
-                carbonOperationalScore: { type: Type.INTEGER, description: "Note d'énergie opérationnelle de 0 à 100" },
-                thermalPerformanceScore: { type: Type.INTEGER, description: "Note de performance thermique globale de 0 à 100" },
-                analysisSummary: { type: Type.STRING, description: "Synthèse textuelle du projet et de sa qualité environnementale" },
-                pointsForts: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: "Liste des points forts écologiques majeurs du projet"
-                },
-                pistesAmelioration: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: "Liste de pistes concrètes d'amélioration d'éco-conception"
-                },
-                re2020Status: {
-                  type: Type.STRING,
-                  description: 'Estimation de conformité RE2020 : "conforme", "limite", "non_conforme"'
-                },
-                re2020Explanation: { type: Type.STRING, description: "Justification du statut réglementaire estimé" },
-                alternatives: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      originalMaterialId: { type: Type.STRING },
-                      originalMaterialName: { type: Type.STRING },
-                      suggestedMaterial: { type: Type.STRING, description: "Matériau alternatif éco-conçu recommandé" },
-                      carbonSaving: { type: Type.NUMBER, description: "Pourcentage d'économie de gaz à effet de serre (0-100)" },
-                      reason: { type: Type.STRING, description: "Bénéfice technique et environnemental" }
-                    },
-                    required: ["originalMaterialId", "originalMaterialName", "suggestedMaterial", "carbonSaving", "reason"]
-                  }
-                }
-              },
-              required: [
-                "globalScore",
-                "carbonEmbodiesScore",
-                "carbonOperationalScore",
-                "thermalPerformanceScore",
-                "analysisSummary",
-                "pointsForts",
-                "pistesAmelioration",
-                "re2020Status",
-                "re2020Explanation",
-                "alternatives"
-              ]
-            }
-          }
+          config: { responseMimeType: 'application/json', responseSchema }
         });
       }
 
@@ -359,16 +270,12 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
       let diagnosticData: any = null;
 
       try {
-        // Strip out enclosing markdown block backticks if present
         let cleanText = rawText.trim();
         if (cleanText.startsWith('```')) {
           cleanText = cleanText.replace(/^```(?:json)?\n?/i, '').replace(/\n?```$/, '');
         }
-        cleanText = cleanText.trim();
-        diagnosticData = JSON.parse(cleanText);
+        diagnosticData = JSON.parse(cleanText.trim());
       } catch (parseError) {
-        console.warn('First parse attempt failed, trying raw string extraction patterns:', parseError);
-        // Attempt aggressive cleanup with regex to extract content inside the outermost curly braces
         try {
           const jsonMatch = rawText.match(/\{[\s\S]*\}/);
           if (jsonMatch) {
@@ -377,7 +284,6 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
             throw parseError;
           }
         } catch (secondaryError: any) {
-          console.error('All JSON parsing attempts failed. Raw response text was:', rawText);
           return res.status(500).json({
             error: 'La réponse structurée renvoyée par le modèle d\'IA n\'a pas pu être convertie en format exploitable. Veuillez réessayer le diagnostic.',
             details: secondaryError.message || secondaryError,
@@ -386,16 +292,9 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
         }
       }
 
-      // Final validation of crucial parsed properties just in case
-      if (typeof diagnosticData.globalScore !== 'number') {
-        diagnosticData.globalScore = 70;
-      }
-      if (!Array.isArray(diagnosticData.pointsForts)) {
-        diagnosticData.pointsForts = ["Analyse globale effectuée pour le projet."];
-      }
-      if (!Array.isArray(diagnosticData.pistesAmelioration)) {
-        diagnosticData.pistesAmelioration = ["Envisager l'augmentation de la part de bio-sourcés."];
-      }
+      if (typeof diagnosticData.globalScore !== 'number') diagnosticData.globalScore = 70;
+      if (!Array.isArray(diagnosticData.pointsForts)) diagnosticData.pointsForts = ["Analyse globale effectuée pour le projet."];
+      if (!Array.isArray(diagnosticData.pistesAmelioration)) diagnosticData.pistesAmelioration = ["Envisager l'augmentation de la part de bio-sourcés."];
 
       res.json({ diagnostic: diagnosticData });
 
@@ -417,12 +316,11 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
       const stripe = getStripeInstance();
       if (!stripe) {
         return res.status(400).json({
-          error: "Le Secret STRIPE_SECRET_KEY de production n'est pas configuré sur ce serveur. Vous pouvez utiliser le mode simulateur sécurisé pour faire l'évaluation.",
+          error: "Le Secret STRIPE_SECRET_KEY de production n'est pas configuré sur ce serveur.",
           isMissingCredentials: true
         });
       }
 
-      // Determine correct URL based on environmental configuration
       const baseUrl = process.env.APP_URL || req.headers.referer || 'http://localhost:3000';
       const cleanBaseUrl = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
       
@@ -430,8 +328,11 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
       const cancelUrl = `${cleanBaseUrl}/?payment=cancel`;
 
       let lineItem: any;
+      let sessionMode: 'payment' | 'subscription' = 'subscription';
+      let trialPeriodDays: number | undefined = undefined;
 
       if (planType === 'single-report') {
+        sessionMode = 'payment';
         lineItem = {
           price_data: {
             currency: 'eur',
@@ -444,45 +345,57 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
           quantity: 1,
         };
       } else if (planType === 'pro') {
+        trialPeriodDays = 7;
         lineItem = {
           price_data: {
             currency: 'eur',
             product_data: {
-              name: 'SaaS RE2020 - Solo Architecte',
-              description: 'Accès illimité à vie/mensuel pour calculs carbone illimités et fiches d\'ACV',
+              name: 'EcoScan RE2020 - Architecte Solo',
+              description: 'Accès illimité pour calculs carbone illimités et fiches d\'ACV. Essai 7 jours gratuit.',
             },
-            unit_amount: 2900, // 29.00 EUR
-            recurring: {
-              interval: 'month',
-            },
+            unit_amount: 3900, // 39.00 EUR
+            recurring: { interval: 'month' },
           },
           quantity: 1,
         };
       } else if (planType === 'enterprise') {
+        trialPeriodDays = 7;
         lineItem = {
           price_data: {
             currency: 'eur',
             product_data: {
-              name: 'SaaS RE2020 - Cabinet Agence',
-              description: 'Mode d\'agence Whitelabel avec logo et couleurs personnalisés + variantes',
+              name: 'EcoScan RE2020 - Cabinet Agence',
+              description: 'Mode agence Whitelabel avec logo et couleurs personnalisés. Essai 7 jours gratuit.',
             },
-            unit_amount: 7900, // 79.00 EUR
-            recurring: {
-              interval: 'month',
+            unit_amount: 8900, // 89.00 EUR
+            recurring: { interval: 'month' },
+          },
+          quantity: 1,
+        };
+      } else if (planType === 'bureau-acv') {
+        trialPeriodDays = 7;
+        lineItem = {
+          price_data: {
+            currency: 'eur',
+            product_data: {
+              name: 'EcoScan RE2020 - Bureau ACV',
+              description: 'Pour les bureaux d\'études spécialisés ACV/RE2020. Essai 7 jours gratuit.',
             },
+            unit_amount: 14900, // 149.00 EUR
+            recurring: { interval: 'month' },
           },
           quantity: 1,
         };
       } else {
-        return res.status(400).json({ error: "Type de plan invalide. Choisissez 'single-report', 'pro' ou 'enterprise'." });
+        return res.status(400).json({ error: "Type de plan invalide. Choisissez 'single-report', 'pro', 'enterprise' ou 'bureau-acv'." });
       }
 
       console.log('[Stripe Session] Creating checkout session for user:', userId, 'and plan:', planType);
 
-      const session = await stripe.checkout.sessions.create({
+      const sessionParams: any = {
         payment_method_types: ['card'],
         line_items: [lineItem],
-        mode: planType === 'single-report' ? 'payment' : 'subscription',
+        mode: sessionMode,
         success_url: successUrl,
         cancel_url: cancelUrl,
         metadata: {
@@ -490,7 +403,16 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
           planType: planType,
           projectId: projectId || '',
         },
-      });
+      };
+
+      // Add trial period for subscription plans (card required at signup, charged on day 8)
+      if (trialPeriodDays && sessionMode === 'subscription') {
+        sessionParams.subscription_data = {
+          trial_period_days: trialPeriodDays,
+        };
+      }
+
+      const session = await stripe.checkout.sessions.create(sessionParams);
 
       res.json({ url: session.url, id: session.id });
     } catch (error: any) {
@@ -519,7 +441,6 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
         return res.status(500).json({ error: "La connexion interne à la base de données Firestore a échoué." });
       }
 
-      // Check user email using the dynamic admin SDK
       const userDoc = await dbServer.collection('users').doc(userId).get();
       const userData = userDoc.exists ? userDoc.data() : null;
       const userEmail = userData?.email || '';
@@ -536,7 +457,6 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
       }
 
       if (!customerId) {
-        // Automatically create customer on Stripe if they don't exist yet
         const customer = await stripe.customers.create({
           email: userEmail || undefined,
           metadata: { userId },
@@ -556,7 +476,6 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
     }
   });
 
-  // Determine production mode robustly (even if NODE_ENV is not explicitly set in the container)
   const isProduction = process.env.NODE_ENV === 'production' || 
     (typeof __filename !== 'undefined' && __filename.endsWith('.cjs')) || 
     (typeof __dirname !== 'undefined' && __dirname.includes('dist'));
@@ -569,7 +488,6 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
     isProduction
   });
 
-  // Serve static files & frontend router in production
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -578,7 +496,6 @@ Calcule la cohérence écologique de ces choix (en tenant compte d'indicateurs R
     });
     app.use(vite.middlewares);
   } else {
-    // In production, server.cjs is located inside the 'dist' directory, so __dirname is the target static path
     const distPath = typeof __dirname !== 'undefined' ? __dirname : path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (req, res) => {
